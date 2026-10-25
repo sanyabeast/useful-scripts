@@ -1,0 +1,12 @@
+# Copy to config.yaml and fill in.
+# gemini_api_key is optional if GEMINI_API_KEY or GOOGLE_API_KEY is set.
+
+gemini_api_key: ""
+digest_name: "AI Digest"
+output_dir: "C:\\Users\\retr0\\Desktop"
+language: English
+topics:
+  - AI
+  - TypeScript
+  - Godot
+  - NVIDIA
