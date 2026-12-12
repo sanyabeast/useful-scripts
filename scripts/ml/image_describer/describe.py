@@ -26,6 +26,7 @@ ignores the cache, --refresh recomputes and overwrites it.
 Progress goes to stderr; the results go to stdout.
 
 Usage:
+    python describe.py                      # no path: every image in the current folder
     python describe.py IMG_OR_FOLDER [...] [--mode scan|detail|deep] [--detail-if WORDS] [--budget 90]
     python describe.py --dir FOLDER ...     # same as giving the folder: every image in it (not recursive)
     python describe.py --list paths.txt ... # one path per line
@@ -117,21 +118,57 @@ def images_in(folder):
     )
 
 
+def describe_folder(folder):
+    """What a folder holds instead of images, for a clear message: '3 .md, 1 folder'."""
+    exts, dirs = {}, 0
+    for n in os.listdir(folder):
+        if os.path.isdir(os.path.join(folder, n)):
+            dirs += 1
+        else:
+            e = os.path.splitext(n)[1].lower() or "no extension"
+            exts[e] = exts.get(e, 0) + 1
+    parts = [f"{c} {e}" for e, c in sorted(exts.items(), key=lambda x: -x[1])[:5]]
+    if dirs:
+        parts.append(f"{dirs} folder(s)")
+    return ", ".join(parts) or "nothing"
+
+
 def collect_paths(a):
-    paths = []
-    for p in a.images:  # a folder given as a path means every image in it
-        paths += images_in(p) if os.path.isdir(p) else [p]
+    """Image paths in input order, and problems with the inputs (missing, not an image, no images)."""
+    paths, problems = [], []
+
+    def add_folder(folder):
+        found = images_in(folder)
+        if not found:
+            problems.append(f"{folder}: folder has no image files (it has: {describe_folder(folder)})")
+        paths.extend(found)
+
+    def add(p):
+        if os.path.isdir(p):
+            add_folder(p)
+        elif not os.path.exists(p):
+            problems.append(f"{p}: no such file or folder")
+        elif os.path.splitext(p)[1].lower() not in IMAGE_EXT:
+            problems.append(f"{p}: not an image file ({os.path.splitext(p)[1] or 'no extension'})")
+        else:
+            paths.append(p)
+
+    inputs = list(a.images)
     if a.list:
         with open(a.list, encoding="utf-8") as f:
-            paths += [line.strip().strip('"') for line in f if line.strip()]
+            inputs += [line.strip().strip('"') for line in f if line.strip()]
     if a.dir:
-        paths += images_in(a.dir)
+        inputs.append(a.dir)
+    if not inputs:  # nothing given: the current folder (an agent asked about "here")
+        inputs.append(os.getcwd())
+    for p in inputs:
+        add(p)
     seen, out = set(), []
     for p in paths:
         if p not in seen:
             seen.add(p)
             out.append(p)
-    return out
+    return out, problems
 
 
 class Florence:
@@ -185,9 +222,16 @@ def main():
     ap.add_argument("--refresh", action="store_true", help="recompute and overwrite cached results")
     a = ap.parse_args()
 
-    paths = collect_paths(a)
+    paths, problems = collect_paths(a)
+    sys.stdout.reconfigure(encoding="utf-8")
+    for pr in problems:
+        log("skip: " + pr)
     if not paths:
-        ap.error("no images given (paths, --dir or --list)")
+        print("NO IMAGES FOUND. Nothing to describe:")
+        for pr in problems:
+            print("  " + pr)
+        print("Do not retry with other options: there are no image files in what was given.")
+        sys.exit(2)
     words = [w.strip().lower() for w in a.detail_if.split(",") if w.strip()]
 
     t0 = time.perf_counter()
@@ -288,12 +332,15 @@ def main():
     summary += ")"
     log(f"done in {total:.1f}s; cache: {cache.hits} hit(s), {cache.writes} new result(s) saved")
 
-    sys.stdout.reconfigure(encoding="utf-8")
     if a.json:
         print(json.dumps({"summary": summary, "results": [results[p] for p in paths if p not in left],
-                          "not_processed": left}, ensure_ascii=False, indent=2))
+                          "not_processed": left, "skipped": problems}, ensure_ascii=False, indent=2))
         return
     print(summary)
+    if problems:
+        print("Skipped:")
+        for pr in problems:
+            print("  " + pr)
     for i, p in enumerate(paths, 1):
         if p in left:
             continue
