@@ -16,11 +16,12 @@ caption or text contains one of the words (English, case-insensitive), at most -
 never runs for ever: call again with the leftover images if needed. Keep it under 2 minutes for
 OpenCode: its shell tool moves longer commands to the background, and the agent loses the output.
 
-Cache: every result is saved in %LOCALAPPDATA%\\useful-scripts\\image-describer\\cache, one JSON file
-per image named by the SHA-256 of its content, so renaming or moving an image keeps its cache and
-copies share it. The key also holds the model, task and beam count. When every requested result is
-cached the model is not loaded at all. --no-cache ignores the cache, --refresh recomputes and
-overwrites it.
+Cache: every result is a plain text file in
+%LOCALAPPDATA%\\useful-scripts\\image-describer\\cache\\<model>\\<sha256 of the image>\\<result>.txt
+(caption, ocr, detail, deep), plus paths.txt with the paths the image was last seen under. Keyed by
+content, so renaming or moving an image keeps its cache and copies share it; another model starts an
+empty folder. When every requested result is cached the model is not loaded at all. --no-cache
+ignores the cache, --refresh recomputes and overwrites it.
 
 Progress goes to stderr; the results go to stdout.
 
@@ -40,11 +41,16 @@ import json
 import os
 import sys
 import time
-from datetime import datetime
 
 REPO = "florence-community/Florence-2-base"
 CACHE_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
-                         "useful-scripts", "image-describer", "cache")
+                         "useful-scripts", "image-describer", "cache", REPO.split("/")[-1])
+CACHE_NAMES = {  # (Florence task, beams) -> cache file name
+    ("<CAPTION>", 3): "caption",
+    ("<OCR>", 3): "ocr",
+    ("<MORE_DETAILED_CAPTION>", 1): "detail",
+    ("<MORE_DETAILED_CAPTION>", 3): "deep",
+}
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".jfif"}
 MODES = {  # mode -> list of (field, Florence task, beams)
     "scan": [("caption", "<CAPTION>", 3), ("text", "<OCR>", 3)],
@@ -66,51 +72,42 @@ def file_hash(path):
 
 
 class Cache:
-    """One JSON file per image content hash: {"sha256", "size", "seen_as", "results": {key: {...}}}."""
+    """A folder per image content hash with one text file per result and paths.txt."""
 
     def __init__(self, enabled, refresh):
         self.enabled, self.refresh = enabled, refresh
         self.hits = self.writes = 0
 
     @staticmethod
-    def key(task, beams):
-        return f"{REPO}|{task}|beams={beams}"
+    def _file(digest, task, beams):
+        return os.path.join(CACHE_DIR, digest, CACHE_NAMES[(task, beams)] + ".txt")
 
-    def _file(self, digest):
-        return os.path.join(CACHE_DIR, digest[:2], digest + ".json")
-
-    def load(self, digest):
-        if not self.enabled:
-            return {}
-        try:
-            with open(self._file(digest), encoding="utf-8") as f:
-                return json.load(f)
-        except (FileNotFoundError, json.JSONDecodeError):
-            return {}
-
-    def get(self, entry, task, beams):
+    def get(self, digest, task, beams):
         if not self.enabled or self.refresh:
             return None
-        hit = entry.get("results", {}).get(self.key(task, beams))
-        return None if hit is None else hit["text"]
+        try:
+            with open(self._file(digest, task, beams), encoding="utf-8") as f:
+                return f.read().strip()
+        except FileNotFoundError:
+            return None
 
-    def put(self, entry, digest, path, task, beams, text, seconds):
+    def put(self, digest, path, task, beams, text):
         if not self.enabled:
             return
-        entry.setdefault("sha256", digest)
-        entry["size"] = os.path.getsize(path)
-        seen = [p for p in entry.get("seen_as", []) if p != path]
-        entry["seen_as"] = ([path] + seen)[:5]
-        entry.setdefault("results", {})[self.key(task, beams)] = {
-            "text": text, "seconds": round(seconds, 1), "created": datetime.now().isoformat(timespec="seconds"),
-        }
-        f = self._file(digest)
+        f = self._file(digest, task, beams)
         os.makedirs(os.path.dirname(f), exist_ok=True)
-        tmp = f + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(entry, fh, ensure_ascii=False, indent=1)
-        os.replace(tmp, f)
+        with open(f + ".tmp", "w", encoding="utf-8") as fh:
+            fh.write(text + "\n")
+        os.replace(f + ".tmp", f)
         self.writes += 1
+        pf = os.path.join(os.path.dirname(f), "paths.txt")
+        try:
+            with open(pf, encoding="utf-8") as fh:
+                seen = [l.strip() for l in fh if l.strip() and l.strip() != path]
+        except FileNotFoundError:
+            seen = []
+        with open(pf, "w", encoding="utf-8") as fh:
+            fh.write("\n".join([path] + seen[:4]) + "\n")
 
 
 def images_in(folder):
@@ -213,7 +210,7 @@ def main():
         return time.perf_counter() - t0 > a.budget
 
     results = {p: {"path": p} for p in paths}
-    meta = {}  # path -> (digest, cache entry)
+    digests = {}  # path -> content hash
     images = {}
 
     def load(p):
@@ -227,12 +224,11 @@ def main():
         r = results[p]
         name = os.path.basename(p)
         try:
-            if p not in meta:
-                digest = file_hash(p)
-                meta[p] = (digest, cache.load(digest))
-            digest, entry = meta[p]
+            if p not in digests:
+                digests[p] = file_hash(p)
+            digest = digests[p]
             for field, task, beams in steps:
-                cached = cache.get(entry, task, beams)
+                cached = cache.get(digest, task, beams)
                 if cached is not None:
                     r[field] = cached
                     cache.hits += 1
@@ -245,7 +241,7 @@ def main():
                 out = clean_ocr(out) if task == "<OCR>" else out
                 dt = time.perf_counter() - t
                 r[field] = out
-                cache.put(entry, digest, p, task, beams, out, dt)
+                cache.put(digest, p, task, beams, out)
                 log(f"[{n}/{total_n}] {field:<7} done in {dt:4.1f}s {name}")
         except Exception as e:  # one bad file must not stop the batch
             r["error"] = f"{type(e).__name__}: {e}"

@@ -10,7 +10,7 @@ Describes images with [Florence-2-base](https://huggingface.co/florence-communit
 - **Detail / deep modes** — detailed description with fast (~8 s per image) or wider beam search
 - **Time budget** — `--budget` (default 90 s) stops starting new work and lists the images left, so a call never hangs an agent
 - **Plain text for LLMs** — compact output by default, `--json` for scripts
-- **Cache by content** — every result is saved in `%LOCALAPPDATA%\useful-scripts\image-describer\cache`, one JSON per image named by the SHA-256 of its content (renames and moves keep it, copies share it); the key also holds model, task and beams. If everything is cached the model is not loaded at all. `--no-cache` ignores it, `--refresh` recomputes
+- **Cache by content** — every result is a plain text file in `%LOCALAPPDATA%\useful-scripts\image-describer\cache\<model>\<sha256>\` (`caption.txt`, `ocr.txt`, `detail.txt`, `deep.txt`, plus `paths.txt` with where the image was last seen); renames and moves keep it, copies share it. If everything is cached the model is not loaded at all. `--no-cache` ignores it, `--refresh` recomputes
 - **Progress on stderr** — what it is doing for each image (cached / computing / done in N s), the model load, matches, budget; results on stdout
 
 ## Requirements
