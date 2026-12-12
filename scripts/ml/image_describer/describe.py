@@ -16,6 +16,14 @@ caption or text contains one of the words (English, case-insensitive), at most -
 never runs for ever: call again with the leftover images if needed. Keep it under 2 minutes for
 OpenCode: its shell tool moves longer commands to the background, and the agent loses the output.
 
+Cache: every result is saved in %LOCALAPPDATA%\\useful-scripts\\image-describer\\cache, one JSON file
+per image named by the SHA-256 of its content, so renaming or moving an image keeps its cache and
+copies share it. The key also holds the model, task and beam count. When every requested result is
+cached the model is not loaded at all. --no-cache ignores the cache, --refresh recomputes and
+overwrites it.
+
+Progress goes to stderr; the results go to stdout.
+
 Usage:
     python describe.py IMG_OR_FOLDER [...] [--mode scan|detail|deep] [--detail-if WORDS] [--budget 90]
     python describe.py --dir FOLDER ...     # same as giving the folder: every image in it (not recursive)
@@ -27,12 +35,16 @@ Captions and OCR are English-only; the model does not get jokes or memes, misrea
 non-Latin text and may invent small details.
 """
 import argparse
+import hashlib
 import json
 import os
 import sys
 import time
+from datetime import datetime
 
 REPO = "florence-community/Florence-2-base"
+CACHE_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
+                         "useful-scripts", "image-describer", "cache")
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".jfif"}
 MODES = {  # mode -> list of (field, Florence task, beams)
     "scan": [("caption", "<CAPTION>", 3), ("text", "<OCR>", 3)],
@@ -43,6 +55,62 @@ MODES = {  # mode -> list of (field, Florence task, beams)
 
 def log(*a):
     print(*a, file=sys.stderr, flush=True)
+
+
+def file_hash(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class Cache:
+    """One JSON file per image content hash: {"sha256", "size", "seen_as", "results": {key: {...}}}."""
+
+    def __init__(self, enabled, refresh):
+        self.enabled, self.refresh = enabled, refresh
+        self.hits = self.writes = 0
+
+    @staticmethod
+    def key(task, beams):
+        return f"{REPO}|{task}|beams={beams}"
+
+    def _file(self, digest):
+        return os.path.join(CACHE_DIR, digest[:2], digest + ".json")
+
+    def load(self, digest):
+        if not self.enabled:
+            return {}
+        try:
+            with open(self._file(digest), encoding="utf-8") as f:
+                return json.load(f)
+        except (FileNotFoundError, json.JSONDecodeError):
+            return {}
+
+    def get(self, entry, task, beams):
+        if not self.enabled or self.refresh:
+            return None
+        hit = entry.get("results", {}).get(self.key(task, beams))
+        return None if hit is None else hit["text"]
+
+    def put(self, entry, digest, path, task, beams, text, seconds):
+        if not self.enabled:
+            return
+        entry.setdefault("sha256", digest)
+        entry["size"] = os.path.getsize(path)
+        seen = [p for p in entry.get("seen_as", []) if p != path]
+        entry["seen_as"] = ([path] + seen)[:5]
+        entry.setdefault("results", {})[self.key(task, beams)] = {
+            "text": text, "seconds": round(seconds, 1), "created": datetime.now().isoformat(timespec="seconds"),
+        }
+        f = self._file(digest)
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        tmp = f + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(entry, fh, ensure_ascii=False, indent=1)
+        os.replace(tmp, f)
+        self.writes += 1
 
 
 def images_in(folder):
@@ -116,6 +184,8 @@ def main():
     ap.add_argument("--budget", type=float, default=90, help="seconds before starting no new work (default 90)")
     ap.add_argument("--threads", type=int, default=0, help="CPU threads for torch (0: torch default)")
     ap.add_argument("--json", action="store_true", help="print JSON instead of plain text")
+    ap.add_argument("--no-cache", action="store_true", help="do not read or write the cache")
+    ap.add_argument("--refresh", action="store_true", help="recompute and overwrite cached results")
     a = ap.parse_args()
 
     paths = collect_paths(a)
@@ -124,63 +194,103 @@ def main():
     words = [w.strip().lower() for w in a.detail_if.split(",") if w.strip()]
 
     t0 = time.perf_counter()
-    from PIL import Image
+    cache = Cache(not a.no_cache, a.refresh)
+    log(f"{len(paths)} image(s), mode {a.mode}" + (f", details for: {', '.join(words)}" if words else "")
+        + f", budget {a.budget:.0f}s, cache " + ("off" if a.no_cache else ("refresh" if a.refresh else CACHE_DIR)))
 
-    fl = Florence(a.threads)
-    log(f"model loaded in {time.perf_counter() - t0:.1f}s")
+    fl = None  # the model loads only when something is not in the cache
+
+    def model():
+        nonlocal fl
+        if fl is None:
+            log("loading Florence-2 model...")
+            t = time.perf_counter()
+            fl = Florence(a.threads)
+            log(f"model loaded in {time.perf_counter() - t:.1f}s")
+        return fl
 
     def over_budget():
         return time.perf_counter() - t0 > a.budget
 
     results = {p: {"path": p} for p in paths}
+    meta = {}  # path -> (digest, cache entry)
     images = {}
 
     def load(p):
         if p not in images:
+            from PIL import Image
             with Image.open(p) as im:
                 images[p] = im.convert("RGB")
         return images[p]
 
-    def do(p, steps):
+    def do(p, steps, n, total_n):
         r = results[p]
+        name = os.path.basename(p)
         try:
-            img = load(p)
+            if p not in meta:
+                digest = file_hash(p)
+                meta[p] = (digest, cache.load(digest))
+            digest, entry = meta[p]
             for field, task, beams in steps:
+                cached = cache.get(entry, task, beams)
+                if cached is not None:
+                    r[field] = cached
+                    cache.hits += 1
+                    log(f"[{n}/{total_n}] {field:<7} cached        {name}")
+                    continue
+                m = model()
+                log(f"[{n}/{total_n}] {field:<7} computing...  {name}")
                 t = time.perf_counter()
-                out = fl.run(img, task, beams)
-                r[field] = clean_ocr(out) if task == "<OCR>" else out
-                log(f"  {field:<7} {time.perf_counter() - t:4.1f}s  {os.path.basename(p)}")
+                out = m.run(load(p), task, beams)
+                out = clean_ocr(out) if task == "<OCR>" else out
+                dt = time.perf_counter() - t
+                r[field] = out
+                cache.put(entry, digest, p, task, beams, out, dt)
+                log(f"[{n}/{total_n}] {field:<7} done in {dt:4.1f}s {name}")
         except Exception as e:  # one bad file must not stop the batch
             r["error"] = f"{type(e).__name__}: {e}"
+            log(f"[{n}/{total_n}] error: {r['error']}")
 
     left, done = [], 0
-    for p in paths:
+    for i, p in enumerate(paths, 1):
         if over_budget() and done:  # always describe at least one image per call
             left.append(p)
             continue
-        do(p, MODES[a.mode])
+        do(p, MODES[a.mode], i, len(paths))
         done += 1
+    if left:
+        log(f"budget of {a.budget:.0f}s reached: {len(left)} image(s) left for the next call")
 
     detailed = []
     if a.mode == "scan" and words:
+        matched = []
         for p in paths:
             r = results[p]
             hay = (r.get("caption", "") + " " + r.get("text", "")).lower()
-            if "error" in r or p in left or not any(w in hay for w in words):
-                continue
+            if "error" not in r and p not in left and any(w in hay for w in words):
+                matched.append(p)
+        log(f"{len(matched)} image(s) match {', '.join(words)}"
+            + (f": {', '.join(os.path.basename(p) for p in matched)}" if matched else ""))
+        for k, p in enumerate(matched, 1):
+            r = results[p]
             if len(detailed) >= a.max_detail:
                 r["note"] = "matched, but over --max-detail"
                 continue
             if over_budget():
                 r["note"] = "matched, but out of time for details"
+                log(f"no time left for the details of {os.path.basename(p)}")
                 continue
-            do(p, MODES["detail"])
+            do(p, MODES["detail"], k, len(matched))
             detailed.append(p)
             images.pop(p, None)
 
     total = time.perf_counter() - t0
     summary = f"{done}/{len(paths)} images in {total:.0f}s (mode {a.mode}"
-    summary += f", detailed {len(detailed)} matching: {', '.join(words)})" if words else ")"
+    summary += f", detailed {len(detailed)} matching: {', '.join(words)}" if words else ""
+    summary += f", {cache.hits} result(s) from cache" if cache.enabled and not a.refresh else ""
+    summary += ", model not loaded" if fl is None else ""
+    summary += ")"
+    log(f"done in {total:.1f}s; cache: {cache.hits} hit(s), {cache.writes} new result(s) saved")
 
     sys.stdout.reconfigure(encoding="utf-8")
     if a.json:
