@@ -6,9 +6,10 @@ Describes images with [Florence-2-base](https://huggingface.co/florence-communit
 
 - **Batch in, one model load** — give it many images or a folder; the model (0.23B, MIT) loads once per run, 10–15 s
 - **Scan mode** (default) — short caption + text found on the image (OCR), about 5 s per image on the CPU
-- **Details in the same run** — `--detail-if "cat,kitten"` also describes in detail the images whose caption or text contains one of the words
+- **Search a folder** — `--find "red dress,gown"` prints in full (with a detailed description) only the images that match, and the rest as one short line each; a comma separates alternatives, all words of one alternative must be present as whole words
+- **Details in the same run** — `--detail-if "cat,kitten"` does the same matching but still prints every image in full
 - **Detail / deep modes** — detailed description with fast (~8 s per image) or wider beam search
-- **Time budget** — `--budget` (default 90 s) stops starting new work and lists the images left, so a call never hangs an agent
+- **Time budget, resumable** — `--budget` (default 90 s) stops starting new work, so a call never hangs an agent; the output says `CHECKED 16 of 500 ... NOT FINISHED`, and running the same command again goes on from there (checked images come from the cache), so each run reports everything found so far
 - **Plain text for LLMs** — compact output by default, `--json` for scripts
 - **Cache by content** — every result is a plain text file in `%LOCALAPPDATA%\useful-scripts\image-describer\cache\<model>\<sha256>\` (`caption.txt`, `ocr.txt`, `detail.txt`, `deep.txt`, plus `paths.txt` with where the image was last seen); renames and moves keep it, copies share it. If everything is cached the model is not loaded at all. `--no-cache` ignores it, `--refresh` recomputes
 - **Progress on stderr** — what it is doing for each image (cached / computing / done in N s), the model load, matches, budget; results on stdout
@@ -27,6 +28,7 @@ CPU build of PyTorch is enough. The model (≈0.5 GB) downloads into the Hugging
 python describe.py "C:\pics"                                  # scan every image in the folder
 python describe.py a.jpg b.png --detail-if "cat,cats,kitten"  # scan + details for matching images
 python describe.py a.jpg --mode detail                        # detailed description
+python describe.py "C:\pics" --find "red dress"              # search; run again while it says NOT FINISHED
 python describe.py "C:\pics" --budget 60 --json
 ```
 

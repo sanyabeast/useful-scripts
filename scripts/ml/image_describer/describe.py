@@ -12,9 +12,15 @@ Modes (--mode):
 In scan mode, --detail-if "cat,kitten" also describes in detail, in the same run, the images whose
 caption or text contains one of the words (English, case-insensitive), at most --max-detail of them.
 
---budget N (default 90) stops starting new work after N seconds and lists what was left, so a call
-never runs for ever: call again with the leftover images if needed. Keep it under 2 minutes for
-OpenCode: its shell tool moves longer commands to the background, and the agent loses the output.
+--find "red dress,gown" is for searching a folder: it prints in full only the images that match (and
+describes them in detail), and the rest as one short line each. A comma separates alternatives; all
+words of one alternative must be in the caption, text or detail, as whole words (--detail-if too).
+
+--budget N (default 90) stops starting new work after N seconds, so a call never runs for ever. The
+output then says "CHECKED 16 of 500" and NOT FINISHED: run the same command again, the checked
+images come from the cache at once and the run goes on from there, so every run reports everything
+found so far. Keep the budget under 2 minutes for OpenCode: its shell tool moves longer commands to
+the background, and the agent loses the output.
 
 Cache: every result is a plain text file in
 %LOCALAPPDATA%\\useful-scripts\\image-describer\\cache\\<model>\\<sha256 of the image>\\<result>.txt
@@ -28,6 +34,7 @@ Progress goes to stderr; the results go to stdout.
 Usage:
     python describe.py                      # no path: every image in the current folder
     python describe.py IMG_OR_FOLDER [...] [--mode scan|detail|deep] [--detail-if WORDS] [--budget 90]
+    python describe.py FOLDER --find "red dress"   # search: matches in full, the rest in one line each
     python describe.py --dir FOLDER ...     # same as giving the folder: every image in it (not recursive)
     python describe.py --list paths.txt ... # one path per line
     add --json for JSON instead of plain text
@@ -40,6 +47,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 
@@ -214,7 +222,9 @@ def main():
     ap.add_argument("--list", help="text file with one image path per line")
     ap.add_argument("--mode", choices=MODES, default="scan")
     ap.add_argument("--detail-if", default="", help="scan mode: comma-separated English words")
-    ap.add_argument("--max-detail", type=int, default=5)
+    ap.add_argument("--find", default="", help="scan mode: comma-separated English words; print in full "
+                    "only the images that have one of them, with details")
+    ap.add_argument("--max-detail", type=int, default=5, help="new detailed descriptions per run")
     ap.add_argument("--budget", type=float, default=90, help="seconds before starting no new work (default 90)")
     ap.add_argument("--threads", type=int, default=0, help="CPU threads for torch (0: torch default)")
     ap.add_argument("--json", action="store_true", help="print JSON instead of plain text")
@@ -232,7 +242,8 @@ def main():
             print("  " + pr)
         print("Do not retry with other options: there are no image files in what was given.")
         sys.exit(2)
-    words = [w.strip().lower() for w in a.detail_if.split(",") if w.strip()]
+    find = [w.strip().lower() for w in a.find.split(",") if w.strip()]
+    words = find or [w.strip().lower() for w in a.detail_if.split(",") if w.strip()]
 
     t0 = time.perf_counter()
     cache = Cache(not a.no_cache, a.refresh)
@@ -291,59 +302,73 @@ def main():
             r["error"] = f"{type(e).__name__}: {e}"
             log(f"[{n}/{total_n}] error: {r['error']}")
 
-    left, done = [], 0
+    # "red dress,gown": a comma separates alternatives; every word of one alternative must be there,
+    # as a whole word (so "red" does not match "covered"), with an optional plural ending.
+    terms = [[re.compile(r"\b" + re.escape(x) + r"(s|es)?\b") for x in w.split()] for w in words]
+
+    def is_match(r):
+        hay = " ".join(r.get(f, "") for f in ("caption", "text", "detail")).lower()
+        return any(all(rx.search(hay) for rx in term) for term in terms)
+
+    # One pass: scan an image and, if it matches the words, describe it in detail at once, so that
+    # a run stopped by the budget has complete results for everything it checked.
+    want_detail = a.mode == "scan" and bool(words)
+    (d_field, d_task, d_beams), = MODES["detail"]
+    left, done, matched, detailed, new_details = [], 0, [], [], 0
     for i, p in enumerate(paths, 1):
         if over_budget() and done:  # always describe at least one image per call
             left.append(p)
             continue
         do(p, MODES[a.mode], i, len(paths))
         done += 1
-    if left:
-        log(f"budget of {a.budget:.0f}s reached: {len(left)} image(s) left for the next call")
-
-    detailed = []
-    if a.mode == "scan" and words:
-        matched = []
-        for p in paths:
-            r = results[p]
-            hay = (r.get("caption", "") + " " + r.get("text", "")).lower()
-            if "error" not in r and p not in left and any(w in hay for w in words):
+        r = results[p]
+        if want_detail and "error" not in r:
+            cached = cache.get(digests[p], d_task, d_beams)
+            if cached is not None:  # free: an earlier run made it, and it helps the match
+                r[d_field] = cached
+            elif is_match(r):
+                if new_details >= a.max_detail:
+                    r["note"] = "matched; no detail yet (over --max-detail for one run)"
+                elif over_budget():
+                    r["note"] = "matched; no detail yet (out of time in this run)"
+                else:
+                    do(p, MODES["detail"], i, len(paths))
+                    new_details += 1
+            if is_match(r):
                 matched.append(p)
+                if r.get(d_field):
+                    detailed.append(p)
+        images.pop(p, None)
+    if left:
+        log(f"budget of {a.budget:.0f}s reached: {len(left)} image(s) left for the next run")
+    if words:
         log(f"{len(matched)} image(s) match {', '.join(words)}"
             + (f": {', '.join(os.path.basename(p) for p in matched)}" if matched else ""))
-        for k, p in enumerate(matched, 1):
-            r = results[p]
-            if len(detailed) >= a.max_detail:
-                r["note"] = "matched, but over --max-detail"
-                continue
-            if over_budget():
-                r["note"] = "matched, but out of time for details"
-                log(f"no time left for the details of {os.path.basename(p)}")
-                continue
-            do(p, MODES["detail"], k, len(matched))
-            detailed.append(p)
-            images.pop(p, None)
 
     total = time.perf_counter() - t0
-    summary = f"{done}/{len(paths)} images in {total:.0f}s (mode {a.mode}"
-    summary += f", detailed {len(detailed)} matching: {', '.join(words)}" if words else ""
-    summary += f", {cache.hits} result(s) from cache" if cache.enabled and not a.refresh else ""
-    summary += ", model not loaded" if fl is None else ""
-    summary += ")"
+    checked = [p for p in paths if p not in set(left)]
+    status = f"CHECKED {done} of {len(paths)} images"
+    status += f", {len(left)} NOT CHECKED YET" if left else " (all of them)"
+    status += f", in {total:.0f}s"
+    status += f", {cache.hits} result(s) from cache" if cache.enabled and not a.refresh else ""
+    status += ", model not loaded" if fl is None else ""
+    match_line = ""
+    if words:
+        match_line = f"MATCHES for {', '.join(words)}: {len(matched)}" + (" so far" if left else "")
+    more = ""
+    if left:
+        more = (f"NOT FINISHED: {len(left)} of {len(paths)} images are not checked yet. To continue, run the "
+                "same command again: checked images are cached, the next run goes on from here.")
     log(f"done in {total:.1f}s; cache: {cache.hits} hit(s), {cache.writes} new result(s) saved")
 
     if a.json:
-        print(json.dumps({"summary": summary, "results": [results[p] for p in paths if p not in left],
-                          "not_processed": left, "skipped": problems}, ensure_ascii=False, indent=2))
+        print(json.dumps({"checked": done, "total": len(paths), "finished": not left,
+                          "matches": matched if words else None,
+                          "results": [results[p] for p in checked],
+                          "not_checked": left, "skipped": problems}, ensure_ascii=False, indent=2))
         return
-    print(summary)
-    if problems:
-        print("Skipped:")
-        for pr in problems:
-            print("  " + pr)
-    for i, p in enumerate(paths, 1):
-        if p in left:
-            continue
+
+    def block(i, p):
         r = results[p]
         print(f"\n[{i}] {p}")
         for field in ("caption", "text", "detail", "note", "error"):
@@ -351,10 +376,35 @@ def main():
                 print("  text: (none)")
             elif r.get(field):
                 print(f"  {field}: {r[field]}")
-    if left:
-        print(f"\nNOT PROCESSED (out of time), call again with these {len(left)}:")
-        for p in left:
-            print(f"  {p}")
+
+    print(status)
+    if match_line:
+        print(match_line)
+    if problems:
+        print("Skipped:")
+        for pr in problems:
+            print("  " + pr)
+    index = {p: i for i, p in enumerate(paths, 1)}
+    if find:
+        for p in matched:
+            block(index[p], p)
+        rest = [p for p in checked if p not in set(matched)]
+        if rest and len(rest) <= 150:
+            print(f"\nChecked, no match ({len(rest)}), short captions:")
+            for p in rest:
+                r = results[p]
+                line = r.get("caption") or r.get("error") or ""
+                text = r.get("text", "")
+                if text:
+                    line += f" | text: {text[:60]}" + ("..." if len(text) > 60 else "")
+                print(f"  {os.path.basename(p)}: {line}")
+        elif rest:
+            print(f"\nChecked, no match: {len(rest)} images (too many to list).")
+    else:
+        for p in checked:
+            block(index[p], p)
+    if more:
+        print("\n" + more)
 
 
 if __name__ == "__main__":
